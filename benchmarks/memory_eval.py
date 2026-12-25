@@ -13,6 +13,7 @@
   paraphrase          换个说法问已存的知识(检索式大脑的天花板,未调参)
   abstain_unknown     库里没有的问题,拒答(返回 None)的比率
   variants_kept       招呼语的多变体回答没被合并(30 次里出现 ≥2 种)
+--distractors 先灌 2052 条仓库自带百科词条当干扰,更接近真实大脑的规模。
 写入方式模拟 consolidator:代码支持 on_conflict 时传 "supersede"(与生产促入一致)。
 """
 import argparse
@@ -41,7 +42,10 @@ def _isolate_agi(tmp):
         pass
 
 
-def run(suite_path=SUITE, seed=0):
+DISTRACTORS = ROOT / "corpus" / "knowledge" / "concept_dict.json"
+
+
+def run(suite_path=SUITE, seed=0, distractors=False):
     from brain.cognitive_brain import CognitiveBrain
     suite = json.loads(Path(suite_path).read_text(encoding="utf-8"))
     tmp = tempfile.mkdtemp(prefix="memeval_")
@@ -54,6 +58,12 @@ def run(suite_path=SUITE, seed=0):
         kw = {"on_conflict": "supersede"} if supports else {}
         return b.add_memory(topic, content, source=source, credibility=cred, **kw)
 
+    if distractors:
+        # 仓库自带的 2052 条百科词条当干扰项,模拟大一点的真实大脑
+        d = json.loads(DISTRACTORS.read_text(encoding="utf-8"))
+        for t, c in d.items():
+            if t and c:
+                promote(t, c, "web_corpus", 0.75)
     for t, c in suite["facts"]:
         promote(t, c, "web_corpus", 0.8)
     for t1, a1, t2, a2 in suite["long_pairs"]:
@@ -97,6 +107,7 @@ def run(suite_path=SUITE, seed=0):
         kept.append(len(seen & set(vs)) >= 2)
     res["variants_kept"] = float(np.mean(kept))
     res["memories"] = len(b.memory)
+    res["distractors"] = bool(distractors)
     res["supersede_supported"] = supports
     return res
 
@@ -105,8 +116,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--json", help="结果另存为 JSON")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--distractors", action="store_true",
+                    help="先灌入 corpus/knowledge/concept_dict.json 的 2052 条百科当干扰项")
     a = ap.parse_args()
-    res = run(seed=a.seed)
+    res = run(seed=a.seed, distractors=a.distractors)
     for k, v in res.items():
         print(f"{k:20s} {v:.3f}" if isinstance(v, float) else f"{k:20s} {v}")
     if a.json:

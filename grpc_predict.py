@@ -489,7 +489,8 @@ class ChatServicer(chatbot_pb2_grpc.ChatBotServiceServicer):
         # 回答再写回语料会形成错误自我强化闭环(答错一次→consolidator
         # 提升进记忆→以后 sim=1.0 精确命中,永远答错)。
         try:
-            if route.startswith("brain["):
+            # 换说法(hybrid)命中是兜底猜测,不回写语料,免得把错配固化成记忆
+            if route.startswith("brain[") and not (dbg or {}).get("hybrid"):
                 full = (dbg or {}).get("full_answer") or response
                 self.brain.learn_dialogue(msg, full, source="live", credibility=0.7)
                 self.logger.log(msg, full, source=route)

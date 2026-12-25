@@ -396,6 +396,31 @@ def _substantive_bigrams(text):
     return _char_bigrams(text) - _STOP_BIGRAMS
 
 
+# 主路径门控的补充:query 核心的实义 bigram 至少要有这个比例被 topic 覆盖。
+# 只靠「有一段 ≥3 字的子串重合」会放过「我昨晚做了什么梦」→「…产生了什么样的影响」
+# (共享「了什么」)、「下一届世界杯冠军是谁」→ topic「世界」这类误命中。
+# 阈值在 memory_dev_suite.json 上定(0.2~0.5 在调参集上效果相同,取 0.3:
+# 加百科干扰时库外误答 1/15 → 0,换说法和原题命中不变);覆盖不够的题交给混合召回再试一次。
+MIN_QUERY_COVER = float(os.environ.get("BRAIN_MIN_QUERY_COVER", "0.3"))
+
+
+def _query_coverage(query, topic):
+    q_core = _strip_question_template(query) or _GATE_STRIP_RE.sub("", query or "").lower()
+    if len(q_core) <= 1:
+        return 1.0                       # 单字核心(「什么是熵」)走原有单字规则
+    qb = _substantive_bigrams(q_core)
+    if not qb:
+        return 1.0
+    return len(qb & _substantive_bigrams(topic or "")) / len(qb)
+
+
+def _gate_ok(query, topic):
+    if not _substantive_overlap(query, topic):
+        return False
+    cover = globals()["MIN_QUERY_COVER"]
+    return cover <= 0 or _query_coverage(query, topic) >= cover
+
+
 def _query_significant_tokens(text):
     """(legacy)兼容旧调用:返回 query 的实义 token 集合。
     新 gate 已切到 _char_bigrams;此函数保留供其它路径继续用。
@@ -1483,9 +1508,46 @@ class CognitiveBrain:
         with self._lock:
             return self._answer_locked(prompt, sim_threshold, sampling)
 
+    def _hybrid(self):
+        h = getattr(self, "_hybrid_recall", None)
+        if h is None:
+            from brain.hybrid_recall import HybridRecall
+            h = self._hybrid_recall = HybridRecall(self)
+        return h
+
+    def _hybrid_fallback(self, prompt, hem, miss):
+        """主路径答不上时,用内容 BM25(+可选向量)再找一次。命中才返回,否则原样返回 miss。"""
+        if os.environ.get("BRAIN_HYBRID", "1") == "0" or hem == "right" or not self.memory:
+            return miss
+        try:
+            hit = self._hybrid().best(prompt)
+        except Exception as e:
+            print(f"[hybrid] error: {e}")
+            return miss
+        if hit is None:
+            return miss
+        i, rel, cos = hit
+        m = self.memory[i]
+        m["last_seen"] = time.time()          # 只记「被用到」,不加可信度:换说法命中不如原题可靠
+        return m["content"], {
+            "topic": m["topic"], "source": m["source"],
+            "credibility": m["credibility"], "similarity": float(rel),
+            "hemisphere": hem, "sampled": False, "hybrid": True,
+            "hybrid_rel": round(float(rel), 4),
+            "hybrid_cos": None if cos is None else round(float(cos), 4),
+            "primary_miss": miss[1].get("reason"),
+            "alternatives": [], "agi": {},
+        }
+
     def _answer_locked(self, prompt, sim_threshold=0.35, sampling=None):
         if not isinstance(prompt, str) or not prompt.strip():
             return None, {"reason": "empty_prompt", "hemisphere": "both"}
+        ans, dbg = self._answer_primary(prompt, sim_threshold, sampling)
+        if ans is None and dbg.get("reason") in ("no_topic_overlap", "below_threshold"):
+            return self._hybrid_fallback(prompt, dbg.get("hemisphere"), (ans, dbg))
+        return ans, dbg
+
+    def _answer_primary(self, prompt, sim_threshold=0.35, sampling=None):
         hem = self.hemisphere_route(prompt)
         # 真正的 sampling 决定:稍后看到 results 再判
         force_sampling = (hem == "right") if sampling is None else sampling
@@ -1521,7 +1583,7 @@ class CognitiveBrain:
         used_recall_fallback = False
         if gate_active:
             filtered = [(m, s, c) for m, s, c in results
-                        if _substantive_overlap(prompt, m.get("topic", ""))]
+                        if _gate_ok(prompt, m.get("topic", ""))]
             if filtered:
                 results = filtered
             else:
@@ -1529,7 +1591,7 @@ class CognitiveBrain:
                 # 用 query 的实义 bigram 全表扫 topic 兜底召回,再用 substring gate 精排。
                 recall = self._topic_bigram_recall(prompt, hem)
                 recall = [(m, s, c) for m, s, c in recall
-                          if _substantive_overlap(prompt, m.get("topic", ""))]
+                          if _gate_ok(prompt, m.get("topic", ""))]
                 if not recall:
                     top_mem_orig, top_sim_orig, _ = results[0]
                     try:
