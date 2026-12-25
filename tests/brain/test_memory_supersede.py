@@ -99,3 +99,70 @@ def test_independent_memory_eval_meets_bar():
     for k in ("exact_recall", "long_topic", "updated_facts", "poisoning_resist",
               "trusted_correction", "abstain_unknown", "variants_kept"):
         assert r[k] >= 0.95, (k, r[k])
+
+
+def _put(b, topic, content, source="web_corpus", cred=0.8):
+    return b.add_memory(topic, content, source=source, credibility=cred, on_conflict="supersede")
+
+
+def test_value_changed_back_becomes_active_again(tmp_path):
+    b = _b(tmp_path)
+    for port in ("8080", "9090", "8080"):
+        _put(b, "系统默认端口", f"端口是{port}")
+    assert _answers(b, "系统默认端口") == {"端口是8080"}
+
+
+def test_rejected_claim_revives_when_trusted_source_confirms(tmp_path):
+    b = _b(tmp_path)
+    _put(b, "火星的卫星数量", "火星没有卫星")
+    _put(b, "火星的卫星数量", "火星有两颗卫星", "live")
+    assert _answers(b, "火星的卫星数量") == {"火星没有卫星"}
+    _put(b, "火星的卫星数量", "火星有两颗卫星", "wikipedia", 0.9)
+    assert _answers(b, "火星的卫星数量") == {"火星有两颗卫星"}
+
+
+@pytest.mark.parametrize("topic", ["爱因斯坦的出生地", "早期人类的工具", "累计折旧的含义", "history的含义"])
+def test_poison_cannot_hide_behind_emotion_substring(tmp_path, topic):
+    b = _b(tmp_path)
+    _put(b, topic, "可信说法", "wikipedia", 0.9)
+    _put(b, topic, "虚假说法", "live", 0.95)
+    assert len(b.active_by_topic(topic)) == 1
+    assert _answers(b, topic) == {"可信说法"}
+
+
+def test_trust_cannot_slide_down_step_by_step(tmp_path):
+    b = _b(tmp_path)
+    _put(b, "发布周期", "每月一次", "web_corpus", 0.75)
+    for i, c in enumerate((0.71, 0.67, 0.63, 0.59)):
+        _put(b, "发布周期", f"谣言{i}", "web_corpus", c)
+    assert _answers(b, "发布周期") == {"谣言0"}          # 只容忍一次抖动,不累积
+    _put(b, "会议室", "A座", "brain", 0.9)
+    _put(b, "会议室", "B座", "sentence_corpus", 0.9)     # 0.50 不能顶掉别的来源的 0.55
+    assert _answers(b, "会议室") == {"A座"}
+
+
+def test_version_numbers_are_distinct_topics(tmp_path):
+    b = _b(tmp_path)
+    _put(b, "版本1.10的特性", "甲")
+    _put(b, "版本11.0的特性", "乙")
+    assert len(b.active_by_topic("版本1.10的特性")) == 1
+    assert all(m.get("superseded_by") is None for m in b.memory)
+
+
+def test_feature_search_skips_superseded(tmp_path):
+    b = _b(tmp_path)
+    _put(b, "公司总部地址", "总部在深圳南山")
+    _put(b, "公司总部地址", "总部在深圳前海")
+    for f in b.feature_index:
+        assert all(m.get("superseded_by") is None for m in b.search_by_feature(f))
+
+
+def test_rejected_content_never_enters_knowledge_graph(tmp_path, monkeypatch):
+    b = _b(tmp_path)
+    _put(b, "地球的形状", "地球是椭球体", "wikipedia", 0.9)
+    _put(b, "地球的形状", "地球是平的", "live", 0.95)
+    seen = []
+    monkeypatch.setattr(b.agi.graph, "ingest_knowledge_passage",
+                        lambda *a, **k: seen.append(repr((a, k))))
+    b.consolidate_batch(n=10)
+    assert any("椭球体" in x for x in seen) and not any("平的" in x for x in seen)

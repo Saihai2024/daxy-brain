@@ -231,8 +231,33 @@ def _memory_trust(m):
     return min(_source_trust(m.get("source")), float(m.get("credibility", 0.0)))
 
 
+_DECIMAL_POINT_RE = re.compile(r"(?<=\d)\.(?=\d)")
+
+
 def _norm_topic(topic):
-    return _GATE_STRIP_RE.sub("", topic or "").lower()
+    # 数字间的小数点有含义:「版本1.10」和「版本11.0」不是同一个知识
+    kept = _DECIMAL_POINT_RE.sub("\u00b7", topic or "")
+    return _GATE_STRIP_RE.sub("", kept).lower()
+
+
+def _trust_ref(m):
+    """别人要取代 m 时得对标的可信度。同来源连续小幅降级时沿用历史最高,防止逐级下滑。"""
+    return max(_memory_trust(m), float(m.get("trust_ref", 0.0)))
+
+
+def _outranks(rec, old):
+    """新知识能否取代旧的。只有同来源才给 SUPERSEDE_MARGIN 的容差(质量分有抖动)。"""
+    margin = SUPERSEDE_MARGIN if rec["source"] == old.get("source") else 0.0
+    return _memory_trust(rec) >= _trust_ref(old) - margin - 1e-9
+
+
+def _is_variant_topic(topic):
+    """整句就是招呼 / 情绪表达(「你好呀」「我失恋了」)才算,多条回答是有意的变体。
+    不能用 hemisphere_route:它按子串匹配,「爱因斯坦」「早期人类」「history」都会中。"""
+    words = {w.lower() for w in (*GREETING_WORDS, *EMOTION_WORDS)}
+    t = _norm_topic(topic)
+    core = t.rstrip("呀啊哦呢吗了哈啦吧嘛的")
+    return any(x in words for x in (t, core, core.lstrip("我好很真太")))
 
 
 def _eff_cred(m):
@@ -1008,6 +1033,9 @@ class CognitiveBrain:
                 m = self.memory[i]
                 if m["content"] != content:
                     continue
+                if m.get("superseded_by") is not None and self._would_win(
+                        topic, content, source, credibility, on_conflict):
+                    continue            # 又变回旧说法 / 有可信来源证实:当新知识重新加入
                 m["hits"] = m.get("hits", 0) + 1
                 m["last_seen"] = time.time()
                 if m.get("superseded_by") is None:   # 被取代/拒收的不复活
@@ -1018,6 +1046,11 @@ class CognitiveBrain:
         # 去重 2: 检查近似已有(dedup_threshold=None 跳过)
         if self.memory and dedup_threshold is not None:
             best_idx, best_score = self._best_match(key)
+            revive = (best_score >= dedup_threshold
+                      and self.memory[best_idx].get("superseded_by") is not None
+                      and self._would_win(topic, content, source, credibility, on_conflict))
+            if revive:
+                best_score = -1.0
             if best_score >= dedup_threshold and self.memory[best_idx]["content"] == content \
                     and self.memory[best_idx].get("superseded_by") is not None:
                 # 同样的内容早就被取代/拒收过:只记一次出现,不复活、也不再新增一条
@@ -1048,7 +1081,7 @@ class CognitiveBrain:
             "meta": meta or {},
         }
         # 招呼/情感类 topic 的多条回答是有意的变体(回答时采样),不做新旧取代
-        if on_conflict == "supersede" and self.hemisphere_route(topic) != "right":
+        if on_conflict == "supersede" and not _is_variant_topic(topic):
             self._resolve_conflict(rec, len(self.memory))
         self.memory.append(rec)
         idx = len(self.memory) - 1
@@ -1064,6 +1097,15 @@ class CognitiveBrain:
         return [i for i in self._norm_topic_index.get(key, ())
                 if self.memory[i].get("superseded_by") is None]
 
+    def _would_win(self, topic, content, source, credibility, on_conflict):
+        """内容曾被取代 / 拒收,现在再次出现:按这次的来源重新裁决能否生效。"""
+        if on_conflict != "supersede":
+            return False
+        rec = {"source": source, "credibility": credibility}
+        actives = [self.memory[i] for i in self.active_by_topic(topic)]
+        return (all(m["content"] != content for m in actives)
+                and all(_outranks(rec, m) for m in actives))
+
     def _resolve_conflict(self, rec, new_idx):
         """rec 即将作为第 new_idx 条加入。和同 topic 的生效知识比可信度,决定谁生效。"""
         olds = [i for i in self.active_by_topic(rec["topic"])
@@ -1071,9 +1113,9 @@ class CognitiveBrain:
         if not olds:
             return
         now = time.time()
-        new_trust = _memory_trust(rec)
-        best_old = max(olds, key=lambda i: _memory_trust(self.memory[i]))
-        if new_trust >= _memory_trust(self.memory[best_old]) - SUPERSEDE_MARGIN:
+        best_old = max(olds, key=lambda i: _trust_ref(self.memory[i]))
+        if all(_outranks(rec, self.memory[i]) for i in olds):
+            rec["trust_ref"] = max(_memory_trust(rec), _trust_ref(self.memory[best_old]))
             dirty = getattr(self, "_supersede_dirty", None)
             if dirty is None:
                 dirty = self._supersede_dirty = set()
@@ -1119,8 +1161,9 @@ class CognitiveBrain:
         """通过特征反查 memory(如 'entities:光速' 找所有提到光速的记忆)"""
         if not hasattr(self, "feature_index"):
             return []
-        ids = list(self.feature_index.get(feature, []))[:top_k]
-        return [self.memory[i] for i in ids if i < len(self.memory)]
+        hits = [self.memory[i] for i in self.feature_index.get(feature, [])
+                if i < len(self.memory)]
+        return [m for m in hits if m.get("superseded_by") is None][:top_k]
 
     def _key_stack(self):
         """栈起所有 memory 的 key 成 [N, assoc_dim] 矩阵 + 行 norm 缓存。
@@ -1724,6 +1767,8 @@ class CognitiveBrain:
             if buf is not None and i < filled and buf.shape[1] == self.assoc_dim:
                 buf[i] = new_keys[j]
                 self._key_norm_buf[i] = np.linalg.norm(new_keys[j]) + 1e-8
+            if m.get("superseded_by") is not None:
+                continue                # 被取代 / 拒收的内容不进 AGI 图谱
             try:
                 self.agi.dao_core.step(
                     new_keys[j],
