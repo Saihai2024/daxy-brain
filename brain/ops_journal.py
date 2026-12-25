@@ -68,12 +68,15 @@ def claim(brain_path, skip=()):
             files.append(dst)
         except OSError:
             pass
-    ops = []
+    ops, usable = [], []
     for fp in files:
         if fp in skip:
+            usable.append(fp)
             continue
+        got = []
         try:
-            with open(fp, encoding="utf-8") as f:
+            # 断电 / 磁盘写满可能把末行截在半个汉字上,不能让它卡死整批
+            with open(fp, encoding="utf-8", errors="replace") as f:
                 for line in f:
                     line = line.strip()
                     if not line:
@@ -83,18 +86,26 @@ def claim(brain_path, skip=()):
                     except ValueError:
                         continue          # 半行(写到一半断电)直接跳过
                     if isinstance(rec, dict) and rec.get("op") in KNOWN_OPS:
-                        ops.append(rec)
+                        got.append(rec)
         except OSError:
-            continue
-    return ops, files
+            continue                      # 没读成就别交出去,否则会被当成处理完删掉
+        ops += got
+        usable.append(fp)
+    return ops, usable
 
 
 def release(files):
+    """删除处理完的领取文件,返回确实已不在盘上的那些。"""
+    gone = []
     for fp in files:
         try:
             os.remove(fp)
-        except OSError:
+        except FileNotFoundError:
             pass
+        except OSError:
+            continue
+        gone.append(fp)
+    return gone
 
 
 def apply(brain, ops):

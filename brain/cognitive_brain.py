@@ -517,6 +517,7 @@ class CognitiveBrain:
         self._keys_version = getattr(self, "_keys_version", 0) + 1
 
     def _load(self):
+        self._loaded_from = self.path
         try:
             with open(self.path, "rb") as f:
                 d = pickle.load(f)
@@ -527,6 +528,7 @@ class CognitiveBrain:
             if os.path.exists(bak):
                 with open(bak, "rb") as f:
                     d = pickle.load(f)
+                self._loaded_from = bak
                 print(f"[brain] 从 .bak 恢复成功")
             else:
                 print(f"[brain] 没有 .bak 备份,全新初始化")
@@ -720,12 +722,13 @@ class CognitiveBrain:
         if old is None:
             return
         keep = f"{self.path}.encoder_v{old}.bak"
-        if os.path.exists(self.path) and not os.path.exists(keep):
+        src = getattr(self, "_loaded_from", self.path)   # 主文件损坏时是 .bak
+        if os.path.exists(src) and not os.path.exists(keep):
             try:
-                os.link(self.path, keep)      # 硬链接:不拷 5GB;save 只换名不原地改
+                os.link(src, keep)      # 硬链接:不拷 5GB;save 只换名不原地改
             except OSError:
                 tmp = f"{keep}.tmp.{os.getpid()}"
-                shutil.copy2(self.path, tmp)
+                shutil.copy2(src, tmp)
                 os.replace(tmp, keep)
         self._migrated_from = None
 
