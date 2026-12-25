@@ -304,7 +304,7 @@ class BrainReloader:
                                  "_csr", "_csr_version", "_keys_version",
                                  "_csr_blocks", "_csr_blocks_version",
                                  "_bigram_idx", "_bigram_filled",
-                                 "_topic_bi", "_topic_index",
+                                 "_topic_bi", "_topic_index", "_norm_topic_index",
                                  "_short_topic_idx"):
                         if hasattr(new_brain, attr):
                             setattr(self.brain, attr, getattr(new_brain, attr))

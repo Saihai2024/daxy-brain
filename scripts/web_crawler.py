@@ -144,12 +144,17 @@ def download_image(url, dest_path, timeout=15):
 
 
 def insert_pending(cur, topic, content, credibility):
-    """写 web_corpus,topic 唯一 -> 已存在则只 bump credibility"""
+    """写 web_corpus,topic 唯一。已存在且内容相同 → 只 bump credibility;
+    内容变了 → 换成新内容并重置为 pending,由 consolidator 裁决新旧谁生效。"""
     cur.execute(
         "INSERT INTO web_corpus (topic, content, status, credibility) "
         "VALUES (%s, %s, 'pending', %s) "
         "ON CONFLICT (topic) DO UPDATE SET "
-        "  credibility = LEAST(1.0, web_corpus.credibility + 0.05) "
+        "  credibility = CASE WHEN web_corpus.content = EXCLUDED.content "
+        "    THEN LEAST(1.0, web_corpus.credibility + 0.05) ELSE EXCLUDED.credibility END, "
+        "  status = CASE WHEN web_corpus.content = EXCLUDED.content "
+        "    THEN web_corpus.status ELSE 'pending' END, "
+        "  content = EXCLUDED.content "
         "RETURNING id, (xmax = 0) AS inserted",
         (topic[:255], content, credibility),
     )

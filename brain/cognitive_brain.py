@@ -208,6 +208,67 @@ def _key_to_idx(key):
     return np.flatnonzero(key).astype(np.uint16)
 
 
+# ---- 写入时更新(supersede)+ 来源可信度上限 ----
+# 同一个知识 topic 来了新内容时,不再「新旧两条并存、回答时随机挑一条」,
+# 而是按来源可信度决定谁生效(Mem0 式写时 UPDATE + 来源封顶的可信度):
+#   trust = min(来源基准分, 这条记忆自己的 credibility)
+#   新 trust >= 旧 trust - SUPERSEDE_MARGIN → 新的生效,旧的标 superseded_by
+#   否则新的只留档(直接标 superseded_by=旧条),不参与检索
+# 来源基准分封顶是防「低可信来源刷量」的关键:50 条网传也顶不掉 1 条百科。
+SUPERSEDE_MARGIN = 0.05
+_SOURCE_TRUST_DEFAULT = 0.45
+
+
+def _source_trust(source):
+    try:
+        from brain.credibility import SOURCE_BASELINE
+    except Exception:  # pragma: no cover
+        return _SOURCE_TRUST_DEFAULT
+    return SOURCE_BASELINE.get(source or "", _SOURCE_TRUST_DEFAULT)
+
+
+def _memory_trust(m):
+    return min(_source_trust(m.get("source")), float(m.get("credibility", 0.0)))
+
+
+_NUM_SEP_RE = re.compile(r"(?<=\d)[.:：](?=\d)")
+
+
+def _norm_topic(topic):
+    # 数字间的小数点 / 冒号有含义:「版本1.10」≠「版本11.0」,「12:30」≠「1:230」
+    kept = _NUM_SEP_RE.sub(lambda m: "\u00b7" if m.group() == "." else "\u2236", topic or "")
+    return _GATE_STRIP_RE.sub("", kept).lower()
+
+
+def _trust_ref(m):
+    """别人要取代 m 时得对标的可信度。同来源连续小幅降级时沿用历史最高,防止逐级下滑。"""
+    return max(_memory_trust(m), float(m.get("trust_ref", 0.0)))
+
+
+def _outranks(rec, old):
+    """新知识能否取代旧的。只有同来源才给 SUPERSEDE_MARGIN 的容差(质量分有抖动)。"""
+    margin = SUPERSEDE_MARGIN if rec["source"] == old.get("source") else 0.0
+    return _memory_trust(rec) >= _trust_ref(old) - margin - 1e-9
+
+
+def _is_variant_topic(topic):
+    """整句就是招呼 / 情绪表达(「你好呀」「我失恋了」)才算,多条回答是有意的变体。
+    不能用 hemisphere_route:它按子串匹配,「爱因斯坦」「早期人类」「history」都会中。"""
+    words = {w.lower() for w in (*GREETING_WORDS, *EMOTION_WORDS)}
+    t = _norm_topic(topic)
+    if t.endswith("吗") and not t.startswith(tuple(w.lower() for w in GREETING_WORDS)):
+        return False                    # 「饿了吗」是在问东西,不是情绪表达
+    core = t.rstrip("呀啊哦呢吗了哈啦吧嘛的")
+    return any(x in words for x in (t, core, core.lstrip("我好很真太")))
+
+
+def _eff_cred(m):
+    """检索用的可信度:被取代的记忆记成 -1,检索时整条跳过。"""
+    if m.get("superseded_by") is not None:
+        return -1.0
+    return m["credibility"]
+
+
 def _csr_from_dense_parallel(dense, threads=None):
     """稠密 → CSR,按行分块用线程池并行。
 
@@ -453,6 +514,7 @@ class CognitiveBrain:
         self._bigram_filled = -1
         self._topic_bi = None
         self._topic_index = None
+        self._norm_topic_index = None
         self._cos_cache = None
         self._keys_version = getattr(self, "_keys_version", 0) + 1
 
@@ -556,7 +618,7 @@ class CognitiveBrain:
             m["key"] = row                     # 视图,不是副本
             m["_idx"] = i
             norms[i] = np.sqrt(len(idx)) + 1e-8   # 二值向量的模 = sqrt(nnz)
-            creds[i] = m["credibility"]
+            creds[i] = _eff_cred(m)
             hems[i] = 1 if m.get("hemisphere", "left") == "right" else 0
         self._key_buf = buf
         self._key_norm_buf = norms
@@ -632,13 +694,23 @@ class CognitiveBrain:
                 m["key"] = row
                 m["_idx"] = i
                 self._key_norm_buf[i] = np.sqrt(len(idx)) + 1e-8
-                self._cred_buf[i] = m.get("credibility", 1.0)
+                self._cred_buf[i] = _eff_cred(dict(m, credibility=m.get("credibility", 1.0)))
                 self._hem_buf[i] = 1 if m.get("hemisphere", "left") == "right" else 0
                 self.memory.append(m)
                 self._index_features(i, m.get("features") or {})
             self._key_filled = len(self.memory)
             self._key_matrix = buf[:self._key_filled]
             self._key_norms = self._key_norm_buf[:self._key_filled]
+            for i, cred in d.get("cred_updates") or ():
+                if 0 <= i < n_now:
+                    self.memory[i]["credibility"] = cred
+                    self._sync_cred(self.memory[i])
+            for i, by, valid_to in d.get("supersede_updates") or ():
+                if 0 <= i < n_now:
+                    m = self.memory[i]
+                    m["superseded_by"] = by
+                    m["valid_to"] = valid_to
+                    self._sync_cred(m)
             if d.get("W1") is not None:
                 self.W1 = d["W1"]               # 编码器被 hebbian 动过,跟上
             if d.get("steps") is not None:
@@ -767,6 +839,15 @@ class CognitiveBrain:
                         "assoc_topk": self.assoc_topk,
                         "steps": self.steps,
                         "encoder_version": getattr(self, "encoder_version", ENCODER_VERSION),
+                        # 被新记忆取代的老记忆(下标 < from_n),读者要同步把它们停用
+                        "cred_updates": [
+                            (i, m["credibility"]) for i, m in enumerate(mem_snapshot[:last_n])
+                            if id(m) in (getattr(self, "_cred_dirty", None) or ())
+                        ],
+                        "supersede_updates": [
+                            (i, mem_out[i].get("superseded_by"), mem_out[i].get("valid_to"))
+                            for i in sorted(getattr(self, "_supersede_dirty", ()) or ())
+                            if i < last_n],
                     }, f, protocol=pickle.HIGHEST_PROTOCOL)
                     f.flush()
                     try:
@@ -775,6 +856,8 @@ class CognitiveBrain:
                         pass
                 os.replace(dtmp, dpath)
             self._last_saved_n = n_now
+            self._supersede_dirty = set()
+            self._cred_dirty = {}
         except Exception as e:
             print(f"[brain] delta 写入失败(不致命,读者会退回全量重载): {e}")
 
@@ -938,8 +1021,13 @@ class CognitiveBrain:
         self.steps += 1
 
     def add_memory(self, topic, content, source="live", credibility=1.0,
-                   meta=None, dedup_threshold=0.95, consolidate=False):
+                   meta=None, dedup_threshold=0.95, consolidate=False,
+                   on_conflict="append"):
         """加新记忆。
+        on_conflict="supersede":同一 topic(规范化后相同)已有不同内容时,
+        按来源可信度决定新旧谁生效(见模块顶部 SUPERSEDE_MARGIN 说明)。招呼/情感类
+        topic(hemisphere_route == "right")的多变体回答始终 append,保留采样多样性。
+        默认 "append" = 旧行为。
         consolidate=True 时同时做 Hebbian 巩固编码器(只在对话型在线学习时使用,
         批量灌库不该开,否则编码器会漂移坍缩)。
         dedup_threshold=None 时跳过 _best_match,适合灾后批量重灌(O(n²) → O(n))。"""
@@ -950,9 +1038,42 @@ class CognitiveBrain:
             # 巩固后重新编码,与最新参数一致
             key = self.encode(topic)
 
-        # 去重: 检查近似已有(dedup_threshold=None 跳过)
+        # 去重 1:同一 topic 下内容完全相同 → 只记一次出现。
+        # 比下面的 key argmax 可靠:同 topic 多条时 argmax 只会落到第一条,
+        # 内容对不上就漏判,同一句话刷 20 次会存 20 条。
+        if self.memory and dedup_threshold is not None:
+            self._ensure_bigram_index()
+            # 同内容可能既有失效的旧条又有生效的新条:先看生效的,加分别落到旧条上
+            for i in sorted(self._norm_topic_index.get(_norm_topic(topic), ()),
+                            key=lambda j: self.memory[j].get("superseded_by") is not None):
+                m = self.memory[i]
+                if m["content"] != content:
+                    continue
+                if m.get("superseded_by") is not None and self._would_win(
+                        topic, content, source, credibility, on_conflict):
+                    continue            # 又变回旧说法 / 有可信来源证实:当新知识重新加入
+                m["hits"] = m.get("hits", 0) + 1
+                m["last_seen"] = time.time()
+                if m.get("superseded_by") is None:   # 被取代/拒收的不复活
+                    m["credibility"] = min(1.0, m["credibility"] + 0.01)
+                    self._sync_cred(m)
+                return i
+
+        # 去重 2: 检查近似已有(dedup_threshold=None 跳过)
         if self.memory and dedup_threshold is not None:
             best_idx, best_score = self._best_match(key)
+            revive = (best_score >= dedup_threshold
+                      and self.memory[best_idx].get("superseded_by") is not None
+                      and self._would_win(topic, content, source, credibility, on_conflict))
+            if revive:
+                best_score = -1.0
+            if best_score >= dedup_threshold and self.memory[best_idx]["content"] == content \
+                    and self.memory[best_idx].get("superseded_by") is not None:
+                # 同样的内容早就被取代/拒收过:只记一次出现,不复活、也不再新增一条
+                m = self.memory[best_idx]
+                m["hits"] = m.get("hits", 0) + 1
+                m["last_seen"] = time.time()
+                return best_idx
             if best_score >= dedup_threshold and self.memory[best_idx]["content"] == content:
                 m = self.memory[best_idx]
                 m["hits"] += 1
@@ -975,12 +1096,57 @@ class CognitiveBrain:
             "last_seen": time.time(),
             "meta": meta or {},
         }
+        # 招呼/情感类 topic 的多条回答是有意的变体(回答时采样),不做新旧取代
+        if on_conflict == "supersede" and not _is_variant_topic(topic):
+            self._resolve_conflict(rec, len(self.memory))
         self.memory.append(rec)
         idx = len(self.memory) - 1
         self._index_features(idx, rec["features"])
         # 不整表 invalidate:_key_stack 的增量逻辑会把新行追加进容量缓冲。
         # (之前每 add 一条就重建 3.5GB 矩阵,批量巩固时是最大 CPU 黑洞)
         return idx
+
+    def active_by_topic(self, topic):
+        """规范化 topic 相同、仍然生效(未被取代)的记忆下标。"""
+        self._ensure_bigram_index()
+        key = _norm_topic(topic)
+        return [i for i in self._norm_topic_index.get(key, ())
+                if self.memory[i].get("superseded_by") is None]
+
+    def _would_win(self, topic, content, source, credibility, on_conflict):
+        """内容曾被取代 / 拒收,现在再次出现:按这次的来源重新裁决能否生效。"""
+        if on_conflict != "supersede":
+            return False
+        rec = {"source": source, "credibility": credibility}
+        actives = [self.memory[i] for i in self.active_by_topic(topic)]
+        return (all(m["content"] != content for m in actives)
+                and all(_outranks(rec, m) for m in actives))
+
+    def _resolve_conflict(self, rec, new_idx):
+        """rec 即将作为第 new_idx 条加入。和同 topic 的生效知识比可信度,决定谁生效。"""
+        olds = [i for i in self.active_by_topic(rec["topic"])
+                if self.memory[i]["content"] != rec["content"]]
+        if not olds:
+            return
+        now = time.time()
+        best_old = max(olds, key=lambda i: _trust_ref(self.memory[i]))
+        if all(_outranks(rec, self.memory[i]) for i in olds):
+            rec["trust_ref"] = max(_memory_trust(rec), _trust_ref(self.memory[best_old]))
+            dirty = getattr(self, "_supersede_dirty", None)
+            if dirty is None:
+                dirty = self._supersede_dirty = set()
+            for i in olds:
+                m = self.memory[i]
+                m["superseded_by"] = new_idx
+                m["valid_to"] = now
+                self._sync_cred(m)
+                dirty.add(i)            # 已落盘的老记忆状态变了:下次 delta 要带上
+            rec["supersedes"] = olds
+        else:
+            # 可信度不够:留档备查,但不生效
+            rec["superseded_by"] = best_old
+            rec["valid_to"] = now
+            rec["rejected"] = "lower_trust"
 
     def _index_features(self, idx, features):
         """把这条 memory 的所有特征加到倒排索引。"""
@@ -1011,8 +1177,9 @@ class CognitiveBrain:
         """通过特征反查 memory(如 'entities:光速' 找所有提到光速的记忆)"""
         if not hasattr(self, "feature_index"):
             return []
-        ids = list(self.feature_index.get(feature, []))[:top_k]
-        return [self.memory[i] for i in ids if i < len(self.memory)]
+        hits = [self.memory[i] for i in self.feature_index.get(feature, [])
+                if i < len(self.memory)]
+        return [m for m in hits if m.get("superseded_by") is None][:top_k]
 
     def _key_stack(self):
         """栈起所有 memory 的 key 成 [N, assoc_dim] 矩阵 + 行 norm 缓存。
@@ -1041,7 +1208,7 @@ class CognitiveBrain:
             if n:
                 buf[:n] = np.stack([m["key"] for m in self.memory])
                 norms[:n] = np.linalg.norm(buf[:n], axis=1) + 1e-8
-                creds[:n] = [m["credibility"] for m in self.memory]
+                creds[:n] = [_eff_cred(m) for m in self.memory]
                 hems[:n] = [1 if m.get("hemisphere", "left") == "right" else 0
                             for m in self.memory]
             for i, m in enumerate(self.memory):
@@ -1073,7 +1240,7 @@ class CognitiveBrain:
                 m = self.memory[i]
                 buf[i] = m["key"]
                 self._key_norm_buf[i] = np.linalg.norm(buf[i]) + 1e-8
-                self._cred_buf[i] = m["credibility"]
+                self._cred_buf[i] = _eff_cred(m)
                 self._hem_buf[i] = 1 if m.get("hemisphere", "left") == "right" else 0
                 m["_idx"] = i
             self._key_filled = n
@@ -1196,7 +1363,10 @@ class CognitiveBrain:
             self._short_topic_idx = []
             self._topic_bi = []
             self._topic_index = {}
+            self._norm_topic_index = {}
             filled = 0
+        if getattr(self, "_norm_topic_index", None) is None:
+            self._norm_topic_index = {}
         if getattr(self, "_topic_bi", None) is None:
             self._topic_bi = []
         if getattr(self, "_topic_index", None) is None:
@@ -1204,6 +1374,7 @@ class CognitiveBrain:
         for i in range(filled, n):
             raw = self.memory[i].get("topic") or ""
             self._topic_index.setdefault(raw, []).append(i)
+            self._norm_topic_index.setdefault(_norm_topic(raw), []).append(i)
             t = _GATE_STRIP_RE.sub("", raw).lower()
             if not t:
                 self._topic_bi.append(frozenset())
@@ -1260,7 +1431,7 @@ class CognitiveBrain:
         i = m.get("_idx")
         buf = getattr(self, "_cred_buf", None)
         if buf is not None and i is not None and 0 <= i < getattr(self, "_key_filled", 0):
-            buf[i] = m["credibility"]
+            buf[i] = _eff_cred(m)
 
     def _best_match(self, key):
         K = self._key_stack()
@@ -1322,7 +1493,7 @@ class CognitiveBrain:
             cos = self._cos_all(prompt)[cand_idx_arr]
             creds = self._cred_buf[cand_idx_arr]
             score = cos * creds
-            order = np.argsort(-score)[:top_k]
+            order = [k for k in np.argsort(-score) if creds[k] >= 0][:top_k]
             return [(self.memory[cand_idx[k]], float(cos[k]), float(creds[k]))
                     for k in order]
 
@@ -1555,12 +1726,20 @@ class CognitiveBrain:
             else:
                 return None
         else:
-            m = next((x for x in self.memory if x["topic"] == topic_or_idx), None)
-            if m is None:
+            # 同名多条时改生效的那条(最新的);全被取代了才退回任意一条
+            same = [x for x in self.memory if x["topic"] == topic_or_idx]
+            if not same:
                 return None
+            active = [x for x in same if x.get("superseded_by") is None]
+            m = (active or same)[-1]
         m["credibility"] = max(0.05, min(1.0, m["credibility"] + delta))
         m["last_seen"] = time.time()
+        if delta < 0:
+            m.pop("trust_ref", None)    # 用户说它不对:不再用历史最高分挡住更新
         self._sync_cred(m)
+        if getattr(self, "_cred_dirty", None) is None:
+            self._cred_dirty = {}
+        self._cred_dirty[id(m)] = m     # 下次 delta 带给增量读者
         return m["credibility"]
 
     def learn_dialogue(self, prompt, response, source="live", credibility=0.7):
@@ -1574,7 +1753,7 @@ class CognitiveBrain:
         # add_memory 落库时 topic 截到 255 字,查找键要同样截断,否则长 prompt 永远对不上
         for i in (self._topic_index.get((prompt or "")[:255]) or ()):
             m = self.memory[i]
-            if m["content"] == response:
+            if m["content"] == response and m.get("superseded_by") is None:
                 m["hits"] = m.get("hits", 0) + 1
                 m["last_seen"] = time.time()
                 m["credibility"] = min(1.0, m["credibility"] + 0.005)
@@ -1609,6 +1788,8 @@ class CognitiveBrain:
             if buf is not None and i < filled and buf.shape[1] == self.assoc_dim:
                 buf[i] = new_keys[j]
                 self._key_norm_buf[i] = np.linalg.norm(new_keys[j]) + 1e-8
+            if m.get("superseded_by") is not None:
+                continue                # 被取代 / 拒收的内容不进 AGI 图谱
             try:
                 self.agi.dao_core.step(
                     new_keys[j],
@@ -1679,6 +1860,7 @@ class CognitiveBrain:
             }
         except Exception:
             pass
+        superseded = sum(1 for m in self.memory if m.get("superseded_by") is not None)
         return {
             "neurons": PERC_DIM + self.assoc_dim + CONCEPT_DIM,
             "perception_dim": PERC_DIM,
@@ -1688,6 +1870,7 @@ class CognitiveBrain:
             "growth_events": len(self.growth_log),
             "params_M": self.W1.size / 1e6,
             "memories": len(self.memory),
+            "superseded": superseded,
             "left_brain": left,
             "right_brain": right,
             "feature_count": feature_count,
