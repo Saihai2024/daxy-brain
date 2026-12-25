@@ -183,8 +183,11 @@ def _pg_pass(brain, args):
                             )
                             quarantined += 1
                         elif quality >= PROMOTE_THRESHOLD:
+                            # 同 topic 已有不同内容(语料被重抓/改写)时按来源可信度决定新旧谁生效,
+                            # 不再新旧并存、回答时随机二选一
                             idx = brain.add_memory(
                                 topic, content, source=table, credibility=quality,
+                                on_conflict="supersede",
                             )
                             update_status(
                                 cur, table, row_id, "learned", quality,

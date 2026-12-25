@@ -132,6 +132,7 @@ def apply(brain, ops):
                     source=str(rec.get("source") or "journal"),
                     credibility=max(0.0, min(1.0, float(rec.get("credibility", 0.7)))),
                     meta=rec.get("meta") if isinstance(rec.get("meta"), dict) else None,
+                    on_conflict="supersede",
                 )
                 out["add_memory"] += 1
             elif op == "consolidate":
