@@ -110,6 +110,12 @@ def _new_stub():
     return _stub
 
 
+def grpc_metadata():
+    """gRPC 服务端设了 GRPC_TOKEN 时,仪表盘带同一个口令过去。"""
+    tok = os.environ.get("GRPC_TOKEN", "")
+    return (("x-brain-token", tok),) if tok else None
+
+
 def get_stub():
     global _stub
     with _stub_lock:
@@ -345,7 +351,7 @@ def chat(req: ChatReq):
     for attempt in range(2):
         try:
             stub = get_stub() if attempt == 0 else refresh_stub()
-            resp = stub.Chatbot(grpc_req, timeout=20.0)
+            resp = stub.Chatbot(grpc_req, timeout=20.0, metadata=grpc_metadata())
             return {"response": resp.user_response, "ts": resp.create_time}
         except grpc.RpcError as e:
             last_err = e
@@ -641,24 +647,22 @@ def crawl(req: CrawlReq):
             }}
 
 
+def _brain_path():
+    return str(ROOT / "brain" / "models" / "brain_v2.pkl")
+
+
 @app.post("/api/consolidate")
 def consolidate(min_age_seconds: int = 0):
-    """触发一次 daemon 巩固扫描(同步)。仅用于 UI 手动触发。"""
-    import argparse as _ap
-    from scripts.consolidator_daemon import run_pass
-    from brain.cognitive_brain import CognitiveBrain
-    args = _ap.Namespace(
-        min_age_seconds=min_age_seconds,
-        batch_size=500,
-    )
-    b = CognitiveBrain()
-    r = run_pass(b, args)
-    global _brain
-    _brain = b
-    return {"promoted": r["promoted"],
-            "vision_promoted": r.get("vision_promoted", 0),
-            "quarantined": r["quarantined"],
-            "memories": len(b.memory)}
+    """请 consolidator 立刻跑一轮巩固。
+
+    以前这里在仪表盘进程里直接 run_pass + save():consolidator 内存里的大脑
+    看不到这批新记忆,它下一次 save() 就把它们从 brain_v2.pkl 里冲掉了
+    (PG 里却已标成 learned,再也不会重新促入)。现在只排队,由唯一写者执行。
+    """
+    from brain import ops_journal
+    ops_journal.append_op(_brain_path(), "consolidate",
+                          min_age_seconds=max(0, int(min_age_seconds)))
+    return {"queued": True}
 
 
 class RescoreReq(BaseModel):
@@ -728,10 +732,10 @@ async def voice(file: UploadFile = File(...), language: Optional[str] = Form(Non
         raise HTTPException(400, "no file")
     suffix = Path(file.filename).suffix or ".webm"
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
+    path = tmp.name   # 先记下路径:copy 失败时 finally 里也要能删,别再抛 NameError
     try:
         with tmp:
             shutil.copyfileobj(file.file, tmp)
-        path = tmp.name
         model = _get_whisper()
         # fp16=False 在 CPU 上要的;不传 language 让模型自动检测
         kwargs = {"fp16": False}
@@ -750,7 +754,7 @@ async def voice(file: UploadFile = File(...), language: Optional[str] = Form(Non
                 user_id="voice", user_message=transcription,
                 create_time=int(time.time()),
             )
-            resp = stub.Chatbot(grpc_req, timeout=20.0)
+            resp = stub.Chatbot(grpc_req, timeout=20.0, metadata=grpc_metadata())
             return {"transcription": transcription,
                     "response": resp.user_response,
                     "language": detected_lang}
@@ -823,16 +827,19 @@ class FeedbackReq(BaseModel):
 @app.post("/api/feedback")
 def feedback(req: FeedbackReq):
     """显式 RL 反馈:微调指定 topic 的可信度"""
+    from brain import ops_journal
+    if not (-1.0 <= req.delta <= 1.0):
+        raise HTTPException(400, "delta must be in [-1, 1]")
     b = _get_brain()
-    new_cred = b.feedback(req.topic, req.delta)
+    new_cred = b.feedback(req.topic, req.delta)   # 仪表盘内存里先生效,界面马上看得到
     if new_cred is None:
         raise HTTPException(404, f"topic '{req.topic}' not in brain memory")
-    # 持久化(下次 brain 加载会保留)
+    # 持久化交给 consolidator(brain_v2.pkl 的唯一写者),见 brain/ops_journal.py
     try:
-        b.save()
+        ops_journal.append_op(b.path, "feedback", topic=req.topic, delta=float(req.delta))
     except Exception as e:
         return {"topic": req.topic, "credibility": new_cred, "saved": False, "err": str(e)}
-    return {"topic": req.topic, "credibility": new_cred, "saved": True}
+    return {"topic": req.topic, "credibility": new_cred, "saved": True, "queued": True}
 
 
 @app.get("/api/deep_think")
@@ -867,9 +874,12 @@ def grow_brain(req: GrowBrainReq):
     """新增联想层神经元 + 重编码所有记忆 + 持久化"""
     if req.delta <= 0 or req.delta > 4096:
         raise HTTPException(400, "delta must be in [1, 4096]")
+    from brain import ops_journal
     b = _get_brain()
     ev = b.grow_neurons(delta=req.delta, reason=req.reason or "manual")
-    b.save()
+    # 不在仪表盘进程里 save:交给 consolidator 在它的大脑上扩同样多的神经元再落盘
+    ops_journal.append_op(b.path, "grow", delta=int(req.delta), reason=req.reason or "manual")
+    ev = dict(ev, queued=True)
     # 写 training_log 让概览页能看到
     try:
         import psycopg2
@@ -1043,7 +1053,9 @@ def agi_autonomous_acquire(req: AgiAcquireReq):
     if not req.topic.strip():
         raise HTTPException(400, "topic is required")
     from brain.daxy_agi_core import get_agi_engine
+    from brain import ops_journal
     eng = get_agi_engine(brain=_brain)
+    n_before = len(_brain.memory) if _brain is not None else 0
     res = eng.learner.acquire_and_learn(
         topic=req.topic.strip(),
         agi_engine=eng,
@@ -1053,10 +1065,16 @@ def agi_autonomous_acquire(req: AgiAcquireReq):
     )
     eng.save_state()
     if _brain is not None and res.get("ok"):
+        # 新学到的记忆排进操作日志,由 consolidator 落盘(不在这里 save 整份大脑)
         try:
-            _brain.save()
-        except Exception:
-            pass
+            for m in _brain.memory[n_before:]:
+                ops_journal.append_op(
+                    _brain.path, "add_memory", topic=m.get("topic"),
+                    content=m.get("content"), source=m.get("source"),
+                    credibility=float(m.get("credibility", 0.7)),
+                    meta=m.get("meta") if isinstance(m.get("meta"), dict) else None)
+        except Exception as e:
+            res = dict(res, persist_error=str(e))
     return res
 
 

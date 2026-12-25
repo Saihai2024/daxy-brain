@@ -2121,7 +2121,7 @@ async function growBrain(delta=256) {
       method:"POST", headers:{"Content-Type":"application/json"},
       body: JSON.stringify({delta, reason:"manual_ui"}),
     }).then(x => x.json());
-    toast(`✓ 扩容成功: 联想层 ${r.old_assoc_dim} → ${r.new_assoc_dim} (top-${r.new_topk})`, "success", 5000);
+    toast(`✓ 已扩容: 联想层 ${r.old_assoc_dim} → ${r.new_assoc_dim} (top-${r.new_topk}),后台巩固进程会落盘`, "success", 5000);
     loadOverview();
   } catch(e) { toast("扩容失败: " + e, "error"); }
 }
@@ -2131,7 +2131,7 @@ async function manualConsolidate() {
   toast("巩固中...", "info");
   try {
     const r = await fetch("/api/consolidate?min_age_seconds=0", {method:"POST"}).then(x => x.json());
-    toast(`巩固完成: 文本 ${r.promoted} · 视觉 ${r.vision_promoted||0} · 大脑共 ${r.memories} 条`, "success", 5000);
+    toast(r.queued ? "已提交,后台巩固进程几秒内处理" : `巩固完成: 文本 ${r.promoted} · 视觉 ${r.vision_promoted||0} · 大脑共 ${r.memories} 条`, "success", 5000);
     loadWeb(1); loadSent(1); loadOverview();
   } catch(e) { toast("巩固失败", "error"); }
 }

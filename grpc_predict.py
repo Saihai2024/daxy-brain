@@ -121,8 +121,10 @@ def _chitchat_response(msg):
 class DnnSortRanker:
     def __init__(self):
         self.model = DnnSort().to(config.device)
+        # weights_only=True:这里只需要 state_dict,不允许反序列化任意对象
         self.model.load_state_dict(
-            torch.load("./dnnsort/models/model.pkl", map_location=config.device)
+            torch.load("./dnnsort/models/model.pkl", map_location=config.device,
+                       weights_only=True)
         )
         self.model.eval()
 
@@ -445,6 +447,9 @@ class ChatServicer(chatbot_pb2_grpc.ChatBotServiceServicer):
             preview = ans[:MAX_RESPONSE_PREVIEW]
             hem = dbg.get("hemisphere", "?")
             sampled = dbg.get("sampled", False)
+            # 在线学习要用**完整**答案:截断后的 preview 写回语料会被巩固成
+            # 一条内容残缺的新记忆,learn_dialogue 的精确匹配也永远对不上。
+            dbg["full_answer"] = ans
             return preview, f"brain[{hem}{'~' if sampled else ''}]", dbg
 
         # 2. 附加路径:经典 QA 召回(只在意图分类判为 qa 时)
@@ -471,6 +476,8 @@ class ChatServicer(chatbot_pb2_grpc.ChatBotServiceServicer):
         return FALLBACK_ANSWER, "fallback_unknown", {}
 
     def Chatbot(self, request, context):
+        if not _token_ok(context):
+            context.abort(grpc.StatusCode.UNAUTHENTICATED, "missing or bad token")
         msg = request.user_message
         try:
             response, route, dbg = self._route(msg)
@@ -483,26 +490,65 @@ class ChatServicer(chatbot_pb2_grpc.ChatBotServiceServicer):
         # 提升进记忆→以后 sim=1.0 精确命中,永远答错)。
         try:
             if route.startswith("brain["):
-                self.brain.learn_dialogue(msg, response, source="live", credibility=0.7)
-                self.logger.log(msg, response, source=route)
+                full = (dbg or {}).get("full_answer") or response
+                self.brain.learn_dialogue(msg, full, source="live", credibility=0.7)
+                self.logger.log(msg, full, source=route)
         except Exception as e:
             print(f"[learn] error: {e}")
 
         self._maybe_save()
-        print(f"[{route}] Q: {msg[:30]} | A: {response[:30]} | dbg={dbg}")
+        log_dbg = {k: v for k, v in (dbg or {}).items() if k != "full_answer"}
+        print(f"[{route}] Q: {msg[:30]} | A: {response[:30]} | dbg={log_dbg}")
         return chatbot_pb2.ResponsedMessage(
             user_response=response,
             create_time=int(time.time()),
         )
 
 
+def _bind_address():
+    """默认只听本机。要给别的机器用,显式设 GRPC_HOST=0.0.0.0(并配 GRPC_TOKEN)。"""
+    host = os.environ.get("GRPC_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    port = int(os.environ.get("GRPC_PORT", "9999"))
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"            # IPv6 字面量
+    return f"{host}:{port}"
+
+
+def _token_ok(context):
+    """GRPC_TOKEN 未设置 = 不校验(兼容现有本机调用);设置后要求
+    metadata `x-brain-token` 与之相等(常量时间比较)。"""
+    want = os.environ.get("GRPC_TOKEN", "")
+    if not want:
+        return True
+    got = ""
+    try:
+        for k, v in (context.invocation_metadata() or ()):
+            if k == "x-brain-token":
+                got = v
+                break
+    except Exception:
+        return False
+    import hmac
+    return hmac.compare_digest(str(got).encode(), want.encode())
+
+
+def _check_exposure(addr):
+    """对外监听却没设 GRPC_TOKEN = 谁都能调,直接拒绝启动。"""
+    host = addr.rsplit(":", 1)[0].strip("[]")
+    local = host in ("localhost", "::1") or host.startswith("127.")
+    if not local and not os.environ.get("GRPC_TOKEN", ""):
+        raise SystemExit(f"[grpc] 监听 {addr} 必须先设 GRPC_TOKEN,拒绝启动")
+
+
 def serve():
-    grpc_port = int(os.environ.get("GRPC_PORT", "9999"))
+    addr = _bind_address()
+    _check_exposure(addr)
     server = grpc.server(futures.ThreadPoolExecutor(max_workers=10))
     chatbot_pb2_grpc.add_ChatBotServiceServicer_to_server(ChatServicer(), server)
-    server.add_insecure_port(f"[::]:{grpc_port}")
+    server.add_insecure_port(addr)
     server.start()
-    print(f"gRPC ChatBotService listening on :{grpc_port}")
+    # run.py 按 "listening on :<port>" 判断就绪,格式别动
+    print(f"gRPC ChatBotService listening on :{addr.rsplit(':', 1)[1]} (bind {addr})")
     try:
         while True:
             time.sleep(3600)

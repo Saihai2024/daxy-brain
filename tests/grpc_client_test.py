@@ -11,6 +11,8 @@ from chatbot_grpc import chatbot_pb2, chatbot_pb2_grpc
 def main():
     channel = grpc.insecure_channel("localhost:9999")
     stub = chatbot_pb2_grpc.ChatBotServiceStub(channel)
+    token = os.environ.get("GRPC_TOKEN", "")
+    metadata = (("x-brain-token", token),) if token else None
     queries = [
         "光速",                # brain hit (web_corpus)
         "降维打击",            # brain hit
@@ -28,7 +30,7 @@ def main():
         req = chatbot_pb2.ReceivedMessage(
             user_id="u1", user_message=q, create_time=int(time.time())
         )
-        resp = stub.Chatbot(req)
+        resp = stub.Chatbot(req, metadata=metadata)
         line = f"Q: {q}\nA: {resp.user_response[:200]}\n"
         out.append(line)
     with open("_grpc_results.txt", "w", encoding="utf-8") as f:
