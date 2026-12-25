@@ -135,8 +135,10 @@ _JOURNAL_APPLIED = set()
 def _apply_journal(brain):
     ops, files = ops_journal.claim(brain.path, skip=_JOURNAL_APPLIED)
     res = ops_journal.apply(brain, ops)
+    # 领到的文件里有「重放过但没 save 成功」的:改动还只在内存里,这轮必须 save 才能删日志
+    unsaved = not _JOURNAL_APPLIED.isdisjoint(files)
+    changed = unsaved or (res["feedback"] + res["grow"] + res["add_memory"]) > 0
     _JOURNAL_APPLIED.update(files)
-    changed = (res["feedback"] + res["grow"] + res["add_memory"]) > 0
     return res, files, changed
 
 
@@ -152,8 +154,9 @@ def run_pass(brain, args):
     except Exception:
         if changed:
             brain.save()
-            ops_journal.release(claimed)
-            _JOURNAL_APPLIED.difference_update(claimed)
+        # 没有大脑改动(只有手动巩固请求)也要释放,否则 PG 挂着时会一直被它唤醒重试
+        ops_journal.release(claimed)
+        _JOURNAL_APPLIED.difference_update(claimed)
         raise
     saved = r["promoted"] > 0 or r["vision_promoted"] > 0
     if changed and not saved:
@@ -336,6 +339,7 @@ def main():
             time.sleep(args.interval)
             continue
         t0 = time.time()
+        failed = False
         try:
             r = run_pass(brain, args)
             elapsed = time.time() - t0
@@ -349,6 +353,7 @@ def main():
                 LOG.info(f"[daemon] no actionable rows ({elapsed:.1f}s)")
         except Exception as e:
             import traceback
+            failed = True
             LOG.error(f"[daemon] pass error: {e}\n{traceback.format_exc()}")
 
         if args.once:
@@ -357,7 +362,8 @@ def main():
         deadline = time.time() + args.interval
         while time.time() < deadline:
             time.sleep(min(5.0, max(0.0, deadline - time.time())))
-            if ops_journal.has_pending(brain.path):
+            # 上一轮失败就按正常间隔重试,别让没删掉的日志每 5 秒触发一次整份 save
+            if not failed and ops_journal.has_pending(brain.path):
                 break
 
 
