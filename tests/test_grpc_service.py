@@ -70,3 +70,19 @@ def test_online_learning_uses_full_answer_not_preview(monkeypatch):
     out = svc.Chatbot(SimpleNamespace(user_message="一个长问题"), _Ctx())
     assert len(out.user_response) == gp.MAX_RESPONSE_PREVIEW     # 给用户的仍是截断预览
     assert learned == [long_answer] and logged == [long_answer]  # 学习/落库用完整答案
+
+
+@pytest.mark.parametrize("host,token,ok", [
+    ("127.0.0.1", "", True), ("localhost", "", True), ("::1", "", True),
+    ("0.0.0.0", "", False), ("::", "", False), ("192.168.1.5", "", False),
+    ("0.0.0.0", "t", True),
+])
+def test_refuses_public_listen_without_token(monkeypatch, host, token, ok):
+    monkeypatch.setenv("GRPC_HOST", host)
+    monkeypatch.setenv("GRPC_TOKEN", token)
+    addr = gp._bind_address()
+    if ok:
+        gp._check_exposure(addr)
+    else:
+        with pytest.raises(SystemExit):
+            gp._check_exposure(addr)

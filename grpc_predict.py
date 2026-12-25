@@ -532,8 +532,17 @@ def _token_ok(context):
     return hmac.compare_digest(str(got).encode(), want.encode())
 
 
+def _check_exposure(addr):
+    """对外监听却没设 GRPC_TOKEN = 谁都能调,直接拒绝启动。"""
+    host = addr.rsplit(":", 1)[0].strip("[]")
+    local = host in ("localhost", "::1") or host.startswith("127.")
+    if not local and not os.environ.get("GRPC_TOKEN", ""):
+        raise SystemExit(f"[grpc] 监听 {addr} 必须先设 GRPC_TOKEN,拒绝启动")
+
+
 def serve():
     addr = _bind_address()
+    _check_exposure(addr)
     server = grpc.server(futures.ThreadPoolExecutor(max_workers=10))
     chatbot_pb2_grpc.add_ChatBotServiceServicer_to_server(ChatServicer(), server)
     server.add_insecure_port(addr)

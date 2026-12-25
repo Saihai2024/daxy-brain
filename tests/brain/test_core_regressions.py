@@ -210,3 +210,66 @@ def test_consolidator_run_pass_applies_journal_without_pg(tmp_path, monkeypatch)
     m = next(x for x in after.memory if x["topic"] == "光速是多少")
     assert m["credibility"] == pytest.approx(0.8, abs=1e-6)
     assert not ops_journal.has_pending(b.path)
+
+
+def _journal_daemon(monkeypatch):
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import argparse
+    import consolidator_daemon as cd
+    monkeypatch.setattr(cd, "_JOURNAL_APPLIED", set())
+    monkeypatch.setattr(cd, "_pg_pass", lambda brain, args: {
+        "promoted": 0, "quarantined": 0, "vision_promoted": 0, "grew": None, "hebbian_steps": 0})
+    return cd, argparse.Namespace(min_age_seconds=60, batch_size=10)
+
+
+def test_journal_survives_failed_save(tmp_path, monkeypatch):
+    """save 失败后,下一轮必须真的 save 成功才能删日志,且不重复重放。"""
+    cd, args = _journal_daemon(monkeypatch)
+    b = _brain(tmp_path)
+    b.save()
+    ops_journal.append_op(b.path, "feedback", topic="光速是多少", delta=-0.2)
+    real_save = b.save
+
+    def boom():
+        raise OSError("disk full")
+
+    monkeypatch.setattr(b, "save", boom)
+    for _ in range(2):
+        with pytest.raises(OSError):
+            cd.run_pass(b, args)
+        assert ops_journal.has_pending(b.path)
+    monkeypatch.setattr(b, "save", real_save)
+    cd.run_pass(b, args)
+    after = CognitiveBrain(path=b.path)
+    m = next(x for x in after.memory if x["topic"] == "光速是多少")
+    assert m["credibility"] == pytest.approx(0.8, abs=1e-6)
+    assert not ops_journal.has_pending(b.path)
+
+
+def test_consolidate_request_released_when_pg_down(tmp_path, monkeypatch):
+    cd, args = _journal_daemon(monkeypatch)
+    b = _brain(tmp_path)
+    b.save()
+
+    def pg_down(brain, args):
+        raise ConnectionError("pg down")
+
+    monkeypatch.setattr(cd, "_pg_pass", pg_down)
+    ops_journal.append_op(b.path, "consolidate", min_age_seconds=0)
+    with pytest.raises(ConnectionError):
+        cd.run_pass(b, args)
+    assert not ops_journal.has_pending(b.path)
+
+
+def test_migration_keeps_old_pickle_for_rollback(tmp_path):
+    b = _brain(tmp_path)
+    b.encoder_version = 2
+    b.save()
+    old = Path(b.path).read_bytes()
+    m = CognitiveBrain(path=b.path)
+    m.save()
+    m.save()                                         # 第二次 save 会覆盖 .bak,专用备份不能动
+    assert Path(b.path + ".encoder_v2.bak").read_bytes() == old
+    fresh = CognitiveBrain(path=b.path)
+    fresh.save()
+    assert not list(tmp_path.glob("*.encoder_v3.bak"))

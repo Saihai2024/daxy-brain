@@ -29,6 +29,7 @@
   - 与所有记忆 key 求 cosine,取 top-K,credibility 加权
 """
 import os
+import shutil
 import re
 import time
 import pickle
@@ -507,6 +508,7 @@ class CognitiveBrain:
         # 或 consolidator 的下一次正常 save 落盘。
         loaded_ver = d.get("encoder_version", 1)
         if loaded_ver != ENCODER_VERSION and self.memory:
+            self._migrated_from = loaded_ver
             print(f"[brain] encoder v{loaded_ver} -> v{ENCODER_VERSION},"
                   f" 全量重编码 {len(self.memory)} 条 keys ...")
             t0 = time.time()
@@ -644,6 +646,23 @@ class CognitiveBrain:
             self._last_saved_n = len(self.memory)
         return True, len(new_mem)
 
+    def _keep_pre_migration_copy(self):
+        """编码器迁移后首次落盘前,把旧版 pkl 另存为 `.encoder_v<旧版本>.bak`。
+        旧代码读新版 pkl 检索会失配,而 `.bak` 下次 save 就被覆盖,回滚只能靠这份。
+        备份失败直接抛错、不落盘:宁可晚点迁移,也不能丢掉唯一的回滚点。"""
+        old = getattr(self, "_migrated_from", None)
+        if old is None:
+            return
+        keep = f"{self.path}.encoder_v{old}.bak"
+        if os.path.exists(self.path) and not os.path.exists(keep):
+            try:
+                os.link(self.path, keep)      # 硬链接:不拷 5GB;save 只换名不原地改
+            except OSError:
+                tmp = f"{keep}.tmp.{os.getpid()}"
+                shutil.copy2(self.path, tmp)
+                os.replace(tmp, keep)
+        self._migrated_from = None
+
     def save(self):
         """原子写入 + 上轮快照备份。
         1) 先写 .tmp,fsync
@@ -656,6 +675,7 @@ class CognitiveBrain:
         # 5.1GB 正式文件变成交错垃圾(实测 `invalid load key '\x00'`)。
         tmp = "%s.tmp.%d" % (self.path, os.getpid())
         bak = self.path + ".bak"
+        self._keep_pre_migration_copy()
         # perc_sdr / memory 取快照再 pickle:encode() 会往 perc_sdr 里加新字符,
         # 边遍历边加会抛 `dictionary changed size during iteration`,
         # 异常一抛就留下半截 tmp。值都是共享 ndarray,浅拷贝很便宜。
