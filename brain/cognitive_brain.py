@@ -231,12 +231,12 @@ def _memory_trust(m):
     return min(_source_trust(m.get("source")), float(m.get("credibility", 0.0)))
 
 
-_DECIMAL_POINT_RE = re.compile(r"(?<=\d)\.(?=\d)")
+_NUM_SEP_RE = re.compile(r"(?<=\d)[.:：](?=\d)")
 
 
 def _norm_topic(topic):
-    # 数字间的小数点有含义:「版本1.10」和「版本11.0」不是同一个知识
-    kept = _DECIMAL_POINT_RE.sub("\u00b7", topic or "")
+    # 数字间的小数点 / 冒号有含义:「版本1.10」≠「版本11.0」,「12:30」≠「1:230」
+    kept = _NUM_SEP_RE.sub(lambda m: "\u00b7" if m.group() == "." else "\u2236", topic or "")
     return _GATE_STRIP_RE.sub("", kept).lower()
 
 
@@ -256,6 +256,8 @@ def _is_variant_topic(topic):
     不能用 hemisphere_route:它按子串匹配,「爱因斯坦」「早期人类」「history」都会中。"""
     words = {w.lower() for w in (*GREETING_WORDS, *EMOTION_WORDS)}
     t = _norm_topic(topic)
+    if t.endswith("吗") and not t.startswith(tuple(w.lower() for w in GREETING_WORDS)):
+        return False                    # 「饿了吗」是在问东西,不是情绪表达
     core = t.rstrip("呀啊哦呢吗了哈啦吧嘛的")
     return any(x in words for x in (t, core, core.lstrip("我好很真太")))
 
@@ -699,6 +701,10 @@ class CognitiveBrain:
             self._key_filled = len(self.memory)
             self._key_matrix = buf[:self._key_filled]
             self._key_norms = self._key_norm_buf[:self._key_filled]
+            for i, cred in d.get("cred_updates") or ():
+                if 0 <= i < n_now:
+                    self.memory[i]["credibility"] = cred
+                    self._sync_cred(self.memory[i])
             for i, by, valid_to in d.get("supersede_updates") or ():
                 if 0 <= i < n_now:
                     m = self.memory[i]
@@ -834,6 +840,10 @@ class CognitiveBrain:
                         "steps": self.steps,
                         "encoder_version": getattr(self, "encoder_version", ENCODER_VERSION),
                         # 被新记忆取代的老记忆(下标 < from_n),读者要同步把它们停用
+                        "cred_updates": [
+                            (i, m["credibility"]) for i, m in enumerate(mem_snapshot[:last_n])
+                            if id(m) in (getattr(self, "_cred_dirty", None) or ())
+                        ],
                         "supersede_updates": [
                             (i, mem_out[i].get("superseded_by"), mem_out[i].get("valid_to"))
                             for i in sorted(getattr(self, "_supersede_dirty", ()) or ())
@@ -847,6 +857,7 @@ class CognitiveBrain:
                 os.replace(dtmp, dpath)
             self._last_saved_n = n_now
             self._supersede_dirty = set()
+            self._cred_dirty = {}
         except Exception as e:
             print(f"[brain] delta 写入失败(不致命,读者会退回全量重载): {e}")
 
@@ -1032,7 +1043,9 @@ class CognitiveBrain:
         # 内容对不上就漏判,同一句话刷 20 次会存 20 条。
         if self.memory and dedup_threshold is not None:
             self._ensure_bigram_index()
-            for i in self._norm_topic_index.get(_norm_topic(topic), ()):
+            # 同内容可能既有失效的旧条又有生效的新条:先看生效的,加分别落到旧条上
+            for i in sorted(self._norm_topic_index.get(_norm_topic(topic), ()),
+                            key=lambda j: self.memory[j].get("superseded_by") is not None):
                 m = self.memory[i]
                 if m["content"] != content:
                     continue
@@ -1721,7 +1734,12 @@ class CognitiveBrain:
             m = (active or same)[-1]
         m["credibility"] = max(0.05, min(1.0, m["credibility"] + delta))
         m["last_seen"] = time.time()
+        if delta < 0:
+            m.pop("trust_ref", None)    # 用户说它不对:不再用历史最高分挡住更新
         self._sync_cred(m)
+        if getattr(self, "_cred_dirty", None) is None:
+            self._cred_dirty = {}
+        self._cred_dirty[id(m)] = m     # 下次 delta 带给增量读者
         return m["credibility"]
 
     def learn_dialogue(self, prompt, response, source="live", credibility=0.7):

@@ -166,3 +166,49 @@ def test_rejected_content_never_enters_knowledge_graph(tmp_path, monkeypatch):
                         lambda *a, **k: seen.append(repr((a, k))))
     b.consolidate_batch(n=10)
     assert any("椭球体" in x for x in seen) and not any("平的" in x for x in seen)
+
+
+def test_reconfirming_a_restored_value_boosts_the_active_copy(tmp_path):
+    b = _b(tmp_path)
+    for port in ("8080", "9090", "8080"):
+        idx = _put(b, "系统默认端口", f"端口是{port}")
+    assert _put(b, "系统默认端口", "端口是8080") == idx
+    assert b.memory[idx]["credibility"] == pytest.approx(0.81)
+
+
+def test_emotion_question_is_not_a_variant_topic(tmp_path):
+    b = _b(tmp_path)
+    _put(b, "饿了吗", "饿了么是外卖平台", "wikipedia", 0.9)
+    _put(b, "饿了吗", "虚假说法", "live", 0.95)
+    assert len(b.active_by_topic("饿了吗")) == 1
+    _put(b, "你好吗", "我很好", "sentence_corpus")
+    _put(b, "你好吗", "挺好的", "sentence_corpus")
+    assert len(b.active_by_topic("你好吗")) == 2
+
+
+def test_negative_feedback_unlocks_update(tmp_path):
+    b = _b(tmp_path)
+    _put(b, "发布周期", "每月一次", cred=0.75)
+    _put(b, "发布周期", "每周一次", cred=0.75)
+    b.feedback("发布周期", -0.6)
+    _put(b, "发布周期", "每天一次", cred=0.69)
+    assert _answers(b, "发布周期") == {"每天一次"}
+
+
+def test_clock_times_are_distinct_topics(tmp_path):
+    b = _b(tmp_path)
+    _put(b, "12:30发车", "甲")
+    _put(b, "1:230发车", "乙")
+    assert all(m.get("superseded_by") is None for m in b.memory)
+
+
+def test_feedback_reaches_delta_reader_with_new_rows(tmp_path):
+    w = _b(tmp_path)
+    _put(w, "光速是多少", "约每秒30万公里")
+    w.save()
+    reader = CognitiveBrain(path=w.path)
+    w.feedback("光速是多少", -0.3)
+    _put(w, "新主题", "新内容")
+    w.save()
+    assert reader.apply_delta() == (True, 1)
+    assert reader.memory[0]["credibility"] == pytest.approx(0.5)
