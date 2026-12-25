@@ -652,6 +652,9 @@ def get_agi_engine(brain: Optional[Any] = None) -> DaxyAgiEngine:
     with _GLOBAL_LOCK:
         if _GLOBAL_AGI_ENGINE is None:
             _GLOBAL_AGI_ENGINE = DaxyAgiEngine(brain=brain)
-        elif brain is not None and _GLOBAL_AGI_ENGINE.brain is None:
+        elif brain is not None and _GLOBAL_AGI_ENGINE.brain is not brain:
+            # 进程里换了脑(仪表盘热重载会 new 一个 CognitiveBrain):跟到最新的那个。
+            # 旧逻辑只在 brain 为 None 时绑定,于是永远钉在第一个实例上 ——
+            # deliberate 拿旧记忆作答,而且旧的整份大脑一直无法释放。
             _GLOBAL_AGI_ENGINE.attach_brain(brain)
         return _GLOBAL_AGI_ENGINE

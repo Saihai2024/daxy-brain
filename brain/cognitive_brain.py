@@ -57,7 +57,7 @@ ASSOC_TOPK = 60
 # cosine 虚高(0.98+),答非所问只能靠 gate 硬挡。
 # v2 加 bigram 通道:实义 bigram(剔除 _STOP_BIGRAMS)各自有独立 SDR,
 # "量子纠缠" 和 "你会什么" 的编码从根上拉开。
-ENCODER_VERSION = 2
+ENCODER_VERSION = 3   # v3: bigram 通道覆盖全文(v2 只看末尾 16 字,长 topic 前缀被丢)
 BIGRAM_ALPHA = 0.45   # 合成权重:ctx = α·norm(unigram) + (1-α)·norm(bigram)
 LEARN_RATE = 0.05
 WEIGHT_DECAY = 1e-7   # 几乎不忘,corpus 是底子
@@ -513,6 +513,9 @@ class CognitiveBrain:
             new_keys = self.encode_batch([m["topic"] for m in self.memory])
             for i, m in enumerate(self.memory):
                 m["key"] = new_keys[i]
+            # _restore_keys_from_idx 已经按旧编码器把 key 缓冲铺好且 _key_filled == n,
+            # 不作废的话 _key_stack 不会重建,检索继续用旧 key(实测 0/4 命中)。
+            self._invalidate_keys()
             print(f"[brain] 重编码完成 ({time.time() - t0:.1f}s)")
         self.encoder_version = ENCODER_VERSION
 
@@ -591,6 +594,8 @@ class CognitiveBrain:
             return False, 0                     # 对不上号(错过了好几轮 / 换过脑)
         if int(d.get("assoc_dim", -1)) != int(self.assoc_dim):
             return False, 0                     # grow_neurons 扩过维,必须全量
+        if d.get("encoder_version", 2) != getattr(self, "encoder_version", ENCODER_VERSION):
+            return False, 0                     # 写方和读方编码器版本不同,key 不可混用
         new_mem = d.get("memory") or []
         new_idx = d.get("keys_idx") or []
         if len(new_mem) != len(new_idx) or not new_mem:
@@ -738,6 +743,7 @@ class CognitiveBrain:
                         "assoc_dim": self.assoc_dim,
                         "assoc_topk": self.assoc_topk,
                         "steps": self.steps,
+                        "encoder_version": getattr(self, "encoder_version", ENCODER_VERSION),
                     }, f, protocol=pickle.HIGHEST_PROTOCOL)
                     f.flush()
                     try:
@@ -783,6 +789,7 @@ class CognitiveBrain:
         独立 SDR — 提供词序/词组信息,把"量子纠缠"和"你会什么"从根上拉开。
         两通道各自归一化后按 BIGRAM_ALPHA 合成,再整体归一化。
         """
+        text = text or ""
         chars = text[-CONTEXT_LEN:]
         # 通道 1: unigram
         uni = np.zeros(PERC_DIM, dtype=np.float32)
@@ -791,11 +798,14 @@ class CognitiveBrain:
         n_uni = np.linalg.norm(uni)
         if n_uni > 0:
             uni /= n_uni
-        # 通道 2: 实义 bigram(无衰减,等权)
+        # 通道 2: 实义 bigram(无衰减,等权)。
+        # v3:覆盖**全文**而不是末尾 16 字。v2 时两个只在开头不同的长 topic
+        # (「量子纠缠的主要原理和……」vs「深度学习的主要原理和……」)编出
+        # 一模一样的 key,检索必然答错。≤16 字的文本结果与 v2 完全相同。
         bi = np.zeros(PERC_DIM, dtype=np.float32)
         n_bi_grams = 0
-        for j in range(len(chars) - 1):
-            bg = chars[j:j + 2]
+        for j in range(len(text) - 1):
+            bg = text[j:j + 2]
             if bg in _STOP_BIGRAMS:
                 continue
             bi += self.perc("B|" + bg)
@@ -1359,6 +1369,8 @@ class CognitiveBrain:
             return self._answer_locked(prompt, sim_threshold, sampling)
 
     def _answer_locked(self, prompt, sim_threshold=0.35, sampling=None):
+        if not isinstance(prompt, str) or not prompt.strip():
+            return None, {"reason": "empty_prompt", "hemisphere": "both"}
         hem = self.hemisphere_route(prompt)
         # 真正的 sampling 决定:稍后看到 results 再判
         force_sampling = (hem == "right") if sampling is None else sampling
@@ -1430,7 +1442,9 @@ class CognitiveBrain:
 
         # 自动判采样:多个候选 sim 接近 top → 必然有多变体 → 随机选
         do_sample = force_sampling
-        if not do_sample and len(results) >= 2:
+        # 只有 sampling=None(自动)才按「候选分数接近」自动开采样;
+        # 调用方显式传 sampling=False 时必须确定性返回 top-1。
+        if sampling is None and not do_sample and len(results) >= 2:
             close = sum(1 for _, s, _ in results[:5] if s >= top_sim - 0.05)
             if close >= 2:
                 do_sample = True
@@ -1534,7 +1548,8 @@ class CognitiveBrain:
         """
         # 走 topic 倒排,别再对 7 万条记忆做 Python 线性扫(每次命中都白烧 ~20ms)
         self._ensure_bigram_index()
-        for i in (self._topic_index.get(prompt) or ()):
+        # add_memory 落库时 topic 截到 255 字,查找键要同样截断,否则长 prompt 永远对不上
+        for i in (self._topic_index.get((prompt or "")[:255]) or ()):
             m = self.memory[i]
             if m["content"] == response:
                 m["hits"] = m.get("hits", 0) + 1
@@ -1606,10 +1621,16 @@ class CognitiveBrain:
 
     def decay_unused(self, max_seconds=86400 * 30):
         """长时间未命中的记忆可信度缓慢降低(模拟遗忘)"""
+        # 只扣「上次衰减(或上次命中)之后」新增的闲置天数。
+        # 旧实现每次调用都按 (now - last_seen) 全额再扣一遍,调用 N 次 = 扣 N 倍。
         now = time.time()
         for m in self.memory:
-            days_idle = max(0, (now - m["last_seen"]) / 86400)
+            since = max(m.get("last_seen", now), m.get("decayed_at", 0.0))
+            days_idle = max(0.0, (now - since) / 86400)
+            if days_idle <= 0:
+                continue
             m["credibility"] = max(0.05, m["credibility"] - CRED_DECAY_PER_DAY * days_idle)
+            m["decayed_at"] = now
             self._sync_cred(m)
 
     def stats(self):

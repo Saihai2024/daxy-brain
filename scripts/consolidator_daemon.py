@@ -27,6 +27,7 @@ sys.path.insert(0, str(ROOT))
 
 from utils.db_config import get_pg_conn
 from utils.log_setup import setup_daemon_logger
+from brain import ops_journal
 try:
     from brain.cognitive_brain import CognitiveBrain
     from brain.credibility import score as credibility_score
@@ -126,7 +127,44 @@ def promote_vision_row(brain, cur, row_id, image_path, question, answer):
     return True, phash
 
 
+# 本进程已经重放过、但还没 save 成功的领取文件。save 失败时它们留在盘上,
+# 下一轮 claim 会再读到 —— 靠这个集合避免在同一个内存大脑上重放两遍。
+_JOURNAL_APPLIED = set()
+
+
+def _apply_journal(brain):
+    ops, files = ops_journal.claim(brain.path, skip=_JOURNAL_APPLIED)
+    res = ops_journal.apply(brain, ops)
+    _JOURNAL_APPLIED.update(files)
+    changed = (res["feedback"] + res["grow"] + res["add_memory"]) > 0
+    return res, files, changed
+
+
 def run_pass(brain, args):
+    """一轮:先重放仪表盘写的操作日志,再做 PG 巩固,最后(有改动才)save。"""
+    journal, claimed, changed = _apply_journal(brain)
+    if journal["consolidate_min_age"] is not None:
+        args = argparse.Namespace(**{**vars(args),
+                                     "min_age_seconds": min(args.min_age_seconds,
+                                                            journal["consolidate_min_age"])})
+    try:
+        r = _pg_pass(brain, args)
+    except Exception:
+        if changed:
+            brain.save()
+            ops_journal.release(claimed)
+            _JOURNAL_APPLIED.difference_update(claimed)
+        raise
+    saved = r["promoted"] > 0 or r["vision_promoted"] > 0
+    if changed and not saved:
+        brain.save()
+    ops_journal.release(claimed)
+    _JOURNAL_APPLIED.difference_update(claimed)
+    r["journal"] = journal
+    return r
+
+
+def _pg_pass(brain, args):
     promoted = 0
     quarantined = 0
     vision_promoted = 0
@@ -195,7 +233,10 @@ def run_pass(brain, args):
             hebbian_steps = brain.steps - steps_before
         except Exception as e:
             print(f"[daemon] micro-hebbian skipped: {e}")
-            # 写训练日志
+        # 写训练日志(扩了神经元才写)。
+        # 之前这一段缩进在上面的 except 里,只有 micro-hebbian 失败时才会记,
+        # 而且 grew=None 时 grew['delta'] 会抛 TypeError。
+        if grew:
             try:
                 conn2 = get_pg_conn()
                 with conn2, conn2.cursor() as cur:
@@ -309,7 +350,12 @@ def main():
 
         if args.once:
             break
-        time.sleep(args.interval)
+        # 分片睡眠:仪表盘排了操作(反馈 / 手动巩固)就提前醒,不用等满一个 interval
+        deadline = time.time() + args.interval
+        while time.time() < deadline:
+            time.sleep(min(5.0, max(0.0, deadline - time.time())))
+            if ops_journal.has_pending(brain.path):
+                break
 
 
 if __name__ == "__main__":
