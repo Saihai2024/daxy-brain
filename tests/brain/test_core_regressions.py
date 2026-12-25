@@ -273,3 +273,70 @@ def test_migration_keeps_old_pickle_for_rollback(tmp_path):
     fresh = CognitiveBrain(path=b.path)
     fresh.save()
     assert not list(tmp_path.glob("*.encoder_v3.bak"))
+
+
+def test_journal_line_cut_inside_a_character_is_skipped(tmp_path):
+    p = str(tmp_path / "b.pkl")
+    ops_journal.append_op(p, "feedback", topic="好", delta=0.1)
+    with open(ops_journal.journal_path(p), "ab") as f:
+        f.write('{"op": "feedback", "topic": "光'.encode()[:-1])
+    ops, files = ops_journal.claim(p)
+    assert [o["topic"] for o in ops] == ["好"] and len(files) == 1
+
+
+def test_unreadable_journal_is_not_handed_out_for_deletion(tmp_path, monkeypatch):
+    p = str(tmp_path / "b.pkl")
+    ops_journal.append_op(p, "feedback", topic="好", delta=0.1)
+
+    def denied(*a, **k):
+        raise PermissionError("locked")
+
+    monkeypatch.setattr(ops_journal, "open", denied, raising=False)
+    assert ops_journal.claim(p) == ([], [])
+    monkeypatch.undo()
+    assert len(ops_journal.claim(p)[0]) == 1
+
+
+def test_undeletable_journal_is_not_replayed_twice(tmp_path, monkeypatch):
+    cd, args = _journal_daemon(monkeypatch)
+    b = _brain(tmp_path)
+    ops_journal.append_op(b.path, "feedback", topic="光速是多少", delta=-0.1)
+    monkeypatch.setattr(ops_journal, "release", lambda files: [])
+    for _ in range(3):
+        cd.run_pass(b, args)
+    m = next(x for x in b.memory if x["topic"] == "光速是多少")
+    assert m["credibility"] == pytest.approx(0.9, abs=1e-6)
+
+
+def test_promoted_rows_are_saved_after_failed_save(tmp_path, monkeypatch):
+    cd, args = _journal_daemon(monkeypatch)
+    b = _brain(tmp_path)
+    b.save()
+    idle, real_save = cd._pg_pass, b.save
+
+    def boom():
+        raise OSError("disk full")
+
+    def promote(brain, args):
+        brain.add_memory("新主题甲", "新内容", source="web_corpus", credibility=0.8)
+        brain.save()
+
+    monkeypatch.setattr(b, "save", boom)
+    monkeypatch.setattr(cd, "_pg_pass", promote)
+    with pytest.raises(OSError):
+        cd.run_pass(b, args)
+    monkeypatch.setattr(b, "save", real_save)
+    monkeypatch.setattr(cd, "_pg_pass", idle)
+    cd.run_pass(b, args)
+    assert any(m["topic"] == "新主题甲" for m in CognitiveBrain(path=b.path).memory)
+
+
+def test_rollback_copy_comes_from_bak_when_main_is_corrupt(tmp_path):
+    b = _brain(tmp_path)
+    b.encoder_version = 2
+    b.save()
+    good = Path(b.path).read_bytes()
+    Path(b.path + ".bak").write_bytes(good)
+    Path(b.path).write_bytes(b"")
+    CognitiveBrain(path=b.path).save()
+    assert Path(b.path + ".encoder_v2.bak").read_bytes() == good

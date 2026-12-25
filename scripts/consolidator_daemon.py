@@ -149,20 +149,25 @@ def run_pass(brain, args):
         args = argparse.Namespace(**{**vars(args),
                                      "min_age_seconds": min(args.min_age_seconds,
                                                             journal["consolidate_min_age"])})
+    changed = changed or getattr(brain, "_unsaved", False)
+    n0 = len(brain.memory)
     try:
         r = _pg_pass(brain, args)
     except Exception:
-        if changed:
+        # PG 可能已提交而 save 失败:记住欠一次 save,下一轮没有新数据也要补
+        if changed or len(brain.memory) != n0:
+            brain._unsaved = True
             brain.save()
+            brain._unsaved = False
         # 没有大脑改动(只有手动巩固请求)也要释放,否则 PG 挂着时会一直被它唤醒重试
-        ops_journal.release(claimed)
-        _JOURNAL_APPLIED.difference_update(claimed)
+        _JOURNAL_APPLIED.difference_update(ops_journal.release(claimed))
         raise
     saved = r["promoted"] > 0 or r["vision_promoted"] > 0
     if changed and not saved:
+        brain._unsaved = True
         brain.save()
-    ops_journal.release(claimed)
-    _JOURNAL_APPLIED.difference_update(claimed)
+    brain._unsaved = False
+    _JOURNAL_APPLIED.difference_update(ops_journal.release(claimed))
     r["journal"] = journal
     return r
 
